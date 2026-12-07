@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // Required Notice: Copyright (c) 2026 nanaisu - NBT-AAD (https://github.com/Sq00ky/Supra-iDrive6-Android-Auto)
 #include "dsi_client.hpp"
+#include "log_privacy.hpp"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -63,8 +64,8 @@ void* need(void* lib, const char* name) {
 } // namespace
 
 DsiClient::DsiClient()
-    : lib_(NULL), conn_(NULL), cli_(NULL), attached_(false), quiet_(false),
-      attachedCb_(NULL), dataCb_(NULL), user_(NULL) {}
+    : lib_(NULL), conn_(NULL), cli_(NULL), attached_(false), quiet_(false), quietTx_(false),
+      attachedCb_(NULL), dataCb_(NULL), detachedCb_(NULL), user_(NULL) {}
 
 void DsiClient::setCallbacks(AttachedCb a, DataCb d, void* user) {
     attachedCb_ = a; dataCb_ = d; user_ = user;
@@ -184,6 +185,7 @@ void DsiClient::onDetachedTramp(void* self) {
     c->attached_ = false;
     printf("[DsiClient] DETACHED from server\n");
     fflush(stdout);
+    if (c->detachedCb_) c->detachedCb_(c, c->user_);
 }
 
 void DsiClient::onDataTramp(void* self, void* istream) {
@@ -196,8 +198,9 @@ void DsiClient::onDataTramp(void* self, void* istream) {
     const uint8_t* pl = *reinterpret_cast<const uint8_t* const*>(s + 0x10);
     uint32_t len  = *reinterpret_cast<const uint32_t*>(s + 0x08);
     if (!c->quiet_) {
-        printf("[DsiClient] RX type=0x%x id=0x%x seq=%u len=%u:", type, id, seq, len);
-        for (uint32_t i = 0; pl && i < len && i < 48; ++i) printf(" %02x", pl[i]);
+        printf("[DsiClient] RX type=0x%x id=0x%x seq=%u len=%u%s", type, id, seq, len, nbt::logVerbose() ? ":" : "");
+        // The payload bytes carry the phone's name and Bluetooth address (and more): NBT_VERBOSE=1 only (#324).
+        for (uint32_t i = 0; nbt::logVerbose() && pl && i < len && i < 48; ++i) printf(" %02x", pl[i]);
         printf("\n");
         fflush(stdout);
     }
@@ -226,10 +229,13 @@ bool DsiClient::sendRequest(uint32_t requestId, const std::vector<uint8_t>& payl
     if (!payload.empty()) g_s.streamWrite(stream, &payload[0], (unsigned)payload.size());
     int rc = g_s.streamSend(stream, -1);
     g_s.streamDtor(stream);
-    printf("[DsiClient] TX request id=0x%x payload=%u bytes -> send rc=%d\n",
-           requestId, (unsigned)payload.size(), rc);
-    fflush(stdout);
-    return true;
+    // 0 is the only value a send has returned on the car, so anything else is a failure, and always logged.
+    if (!quietTx_ || rc != 0) {
+        printf("[DsiClient] TX request id=0x%x payload=%u bytes -> send rc=%d%s\n", requestId, (unsigned)payload.size(), rc,
+               rc != 0 ? " (FAILED)" : "");
+        fflush(stdout);
+    }
+    return rc == 0;
 }
 
 } // namespace nbt

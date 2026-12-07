@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // Required Notice: Copyright (c) 2026 nanaisu - NBT-AAD (https://github.com/Sq00ky/Supra-iDrive6-Android-Auto)
 #include "wireless_setup.hpp"
+#include "log_privacy.hpp"
+#include "aa_proto.hpp"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -15,59 +17,47 @@
 namespace nbt {
 namespace wpp {
 
-void putVarint(std::vector<uint8_t>& out, uint64_t v) {
-    while (v >= 0x80) { out.push_back((uint8_t)(v | 0x80)); v >>= 7; }
-    out.push_back((uint8_t)v);
-}
-
 void putString(std::vector<uint8_t>& out, int field, const std::string& s) {
-    putVarint(out, ((uint64_t)field << 3) | 2);
-    putVarint(out, s.size());
+    proto::putVarint(out, ((uint64_t)field << 3) | proto::WIRE_LENGTH);
+    proto::putVarint(out, s.size());
     out.insert(out.end(), s.begin(), s.end());
 }
 
 void putInt(std::vector<uint8_t>& out, int field, uint64_t v) {
-    putVarint(out, ((uint64_t)field << 3) | 0);
-    putVarint(out, v);
-}
-
-bool getVarint(const uint8_t* p, size_t n, size_t& pos, uint64_t& v) {
-    v = 0;
-    int shift = 0;
-    while (pos < n && shift < 64) {
-        uint8_t b = p[pos++];
-        v |= (uint64_t)(b & 0x7f) << shift;
-        if (!(b & 0x80)) return true;
-        shift += 7;
-    }
-    return false;
+    proto::putVarint(out, ((uint64_t)field << 3) | proto::WIRE_VARINT);
+    proto::putVarint(out, v);
 }
 
 bool findVarintField(const uint8_t* p, size_t n, int field, uint64_t& v) {
-    size_t pos = 0;
-    while (pos < n) {
-        uint64_t key;
-        if (!getVarint(p, n, pos, key)) return false;
-        int f = (int)(key >> 3);
-        int wt = (int)(key & 7);
-        if (wt == 0) {
-            uint64_t x;
-            if (!getVarint(p, n, pos, x)) return false;
-            if (f == field) { v = x; return true; }
-        } else if (wt == 2) {
-            uint64_t len;
-            if (!getVarint(p, n, pos, len)) return false;
-            if (pos + len > n) return false;
-            pos += (size_t)len;
-        } else if (wt == 5) {
-            pos += 4;
-        } else if (wt == 1) {
-            pos += 8;
+    return proto::pbFindVarint(p, n, (uint32_t)field, v);
+}
+
+std::string describeFields(const uint8_t* p, size_t n) {
+    std::string out;
+    char buf[48];
+    proto::PbReader r(p, n);
+    proto::PbField f;
+    while (r.next(f)) {
+        if (f.wire == proto::WIRE_VARINT) {
+            snprintf(buf, sizeof(buf), " f%u=%llu", f.num, (unsigned long long)f.value);
+        } else if (f.wire == proto::WIRE_LENGTH) {
+            bool printable = true;
+            for (size_t i = 0; i < f.len; ++i) if (f.data[i] < 32 || f.data[i] > 126) printable = false;
+            if (printable) {
+                snprintf(buf, sizeof(buf), " f%u='", f.num);
+                out += buf;
+                out.append((const char*)f.data, f.len);
+                snprintf(buf, sizeof(buf), "'");
+            } else {
+                snprintf(buf, sizeof(buf), " f%u=<%u bytes>", f.num, (unsigned)f.len);
+            }
         } else {
-            return false;
+            snprintf(buf, sizeof(buf), " f%u=<%s>", f.num, f.wire == proto::WIRE_FIXED32 ? "fixed32" : "fixed64");
         }
+        out += buf;
     }
-    return false;
+    if (!r.ok()) out += " <malformed>";
+    return out;
 }
 
 std::vector<uint8_t> frame(uint16_t id, const std::vector<uint8_t>& payload) {
@@ -240,7 +230,8 @@ static bool writeAll(int fd, const std::vector<uint8_t>& d) {
     {
         struct timeval tv;
         gettimeofday(&tv, NULL);
-        printf("[Wireless] RAW TX t=%ld +%u\n", (long)(tv.tv_sec % 100000) * 1000 + tv.tv_usec / 1000, (unsigned)d.size());
+        if (nbt::logVerbose())
+            printf("[Wireless] RAW TX t=%ld +%u\n", (long)(tv.tv_sec % 100000) * 1000 + tv.tv_usec / 1000, (unsigned)d.size());
     }
     while (off < d.size()) {
         ssize_t n = write(fd, &d[off], d.size() - off);
@@ -324,9 +315,11 @@ static int rxFill(int fd, int timeout_ms) {
     ssize_t k = read(fd, tmp, sizeof(tmp));
     if (k == 0) { g_lastReadEnd = 2; return -1; }
     if (k < 0) { if (errno == EINTR || errno == EAGAIN) return 0; g_lastReadEnd = 3; return -1; }
-    printf("[Wireless] RAW RX t=%ld +%d:", nowMs(), (int)k);
-    for (ssize_t i = 0; i < k && i < 48; ++i) printf(" %02x", tmp[i]);
-    printf("\n");
+    if (nbt::logVerbose()) {   // raw bytes carry the Wi-Fi name and passphrase exchange (#324)
+        printf("[Wireless] RAW RX t=%ld +%d:", nowMs(), (int)k);
+        for (ssize_t i = 0; i < k && i < 48; ++i) printf(" %02x", tmp[i]);
+        printf("\n");
+    }
     // Only the first message of a new link is inspected. Once an Android Auto frame has been
     // accepted, later payloads are not scanned (a passphrase or album name can contain anything).
     if (!g_spokeWpp && g_rxLen == 0 && looksLikeBmwBcl(tmp, (size_t)k)) {
@@ -368,39 +361,11 @@ static void hexdump(const char* tag, const uint8_t* p, size_t n) {
     printf("\n");
 }
 
-// Generic protobuf field dump (no schema): shows what the phone really sent.
-static void dumpProto(const uint8_t* p, size_t n) {
-    size_t pos = 0;
-    printf("[Wireless]    fields:");
-    while (pos < n) {
-        uint64_t key;
-        if (!wpp::getVarint(p, n, pos, key)) { printf(" <bad key>"); break; }
-        int f = (int)(key >> 3), wt = (int)(key & 7);
-        if (f == 0) { printf(" <field 0: not protobuf>"); break; }
-        if (wt == 0) {
-            uint64_t v;
-            if (!wpp::getVarint(p, n, pos, v)) { printf(" <bad varint>"); break; }
-            printf(" f%d=%llu", f, (unsigned long long)v);
-        } else if (wt == 2) {
-            uint64_t len;
-            if (!wpp::getVarint(p, n, pos, len) || pos + len > n) { printf(" <bad len>"); break; }
-            bool pr = true;
-            for (size_t i = 0; i < len; ++i) if (p[pos + i] < 32 || p[pos + i] > 126) pr = false;
-            if (pr) printf(" f%d='%.*s'", f, (int)len, (const char*)(p + pos));
-            else printf(" f%d=<%u bytes>", f, (unsigned)len);
-            pos += (size_t)len;
-        } else if (wt == 5) { printf(" f%d=<fixed32>", f); pos += 4;
-        } else if (wt == 1) { printf(" f%d=<fixed64>", f); pos += 8;
-        } else { printf(" <wiretype %d>", wt); break; }
-    }
-    printf("\n");
-}
-
 // Handles one phone message. Returns 0 = keep going, 1 = handshake finished OK, -1 = write failure.
 static int handleMsg(int fd, uint16_t id, const std::vector<uint8_t>& pl, const ApInfo& ap, uint16_t port,
                      bool& sentInfo, int& startRespSeen, bool& startAcked) {
     printf("[Wireless] RX msg id=%u len=%u\n", id, (unsigned)pl.size());
-    if (!pl.empty()) { hexdump("   payload", &pl[0], pl.size()); dumpProto(&pl[0], pl.size()); }
+    if (!pl.empty()) { if (nbt::logVerbose()) hexdump("   payload", &pl[0], pl.size()); printf("[Wireless]    fields:%s\n", wpp::describeFields(&pl[0], pl.size()).c_str()); }
     if (id == wpp::kWifiInfoRequest) {
         std::vector<uint8_t> resp = wpp::buildInfoResponse(ap);
         printf("[Wireless] TX WifiInfoResponse ssid='%s' bssid='%s' security=%d\n",
@@ -504,7 +469,8 @@ bool runWirelessHandshake(int fd, const ApInfo& ap, uint16_t port, int timeout_m
             // The phone closes Bluetooth once it is moving to Wi-Fi, but only after it has
             // accepted the start. Closing right after WifiInfoResponse, with no accept, is the
             // warm-boot failure: the phone never joins. Treat that as a failed handshake.
-            if (startAcked && sentInfo) {
+            if (startAcked) {
+                // Accepted the start, then closed BT = joining Wi-Fi, not a failure (mode 0 too, where sentInfo is false).
                 printf("[Wireless] phone closed Bluetooth after accepting the Wi-Fi start (joining)\n");
                 return true;
             }
